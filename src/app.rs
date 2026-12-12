@@ -37,6 +37,9 @@ pub struct SnifferApp {
     error: Option<String>,
     rects: Vec<TreemapRect>,
     rects_key: Option<(PathBuf, usize, egui::Rect)>,
+    selected: Option<PathBuf>,
+    pending_delete: Option<PathBuf>,
+    status: Option<String>,
 }
 
 impl SnifferApp {
@@ -69,6 +72,9 @@ impl SnifferApp {
             error: None,
             rects: Vec::new(),
             rects_key: None,
+            selected: None,
+            pending_delete: None,
+            status: None,
         };
         if is_dir {
             app.start_scan();
@@ -97,6 +103,7 @@ impl SnifferApp {
         self.progress_entries = 0;
         self.progress_bytes = 0;
         self.error = None;
+        self.pending_delete = None;
     }
 
     fn cancel_scan(&mut self) {
@@ -157,11 +164,71 @@ impl SnifferApp {
         self.root = FsNode::new(root.clone(), root.is_dir());
         self.rects.clear();
         self.rects_key = None;
+        self.selected = None;
+        self.pending_delete = None;
+        self.status = None;
         self.error = None;
         if root.is_dir() {
             self.start_scan();
         } else {
             self.error = Some(format!("{} não é um diretório", root.display()));
+        }
+    }
+
+
+
+    fn request_delete(&mut self) {
+        let Some(path) = &self.selected else { return; };
+        if path == &self.scan_root {
+            self.status = Some("Não é possível excluir a raiz da varredura.".to_string());
+            return;
+        }
+        if find_node(&self.root, path).is_some() {
+            self.pending_delete = Some(path.clone());
+        }
+    }
+
+    fn confirm_delete(&mut self) {
+        let Some(path) = self.pending_delete.take() else {
+            return;
+        };
+        if path == self.scan_root {
+            self.status = Some("Não é possível excluir a raiz da varredura.".to_string());
+            return;
+        }
+        let result = match std::fs::symlink_metadata(&path) {
+            Ok(meta) => {
+                let ft = meta.file_type();
+                if ft.is_symlink() || ft.is_file() {
+                    std::fs::remove_file(&path)
+                } else if ft.is_dir() {
+                    std::fs::remove_dir_all(&path)
+                } else {
+                    std::fs::remove_file(&path)
+                }
+            }
+            Err(err) => Err(err),
+        };
+        match result {
+            Ok(()) => {
+                let msg = format!("Excluído: {}", path.display());
+                if self.selected.as_ref() == Some(&path) {
+                    self.selected = None;
+                }
+                if self.focus == path || self.focus.starts_with(&path) {
+                    self.focus = self
+                        .focus
+                        .parent()
+                        .filter(|p| p.starts_with(&self.scan_root))
+                        .map(|p| p.to_path_buf())
+                        .unwrap_or_else(|| self.scan_root.clone());
+                }
+                self.start_scan();
+                self.status = Some(msg);
+            }
+            Err(err) => {
+                self.status = Some(format!("Falha ao excluir {}: {}", path.display(), err));
+            }
         }
     }
 
@@ -180,6 +247,17 @@ impl SnifferApp {
                     .clicked()
                 {
                     self.start_scan();
+                }
+                let can_delete = self
+                    .selected
+                    .as_ref()
+                    .map(|p| p != &self.scan_root)
+                    .unwrap_or(false);
+                if ui
+                    .add_enabled(can_delete && !self.scanning, egui::Button::new("Excluir selecionado"))
+                    .clicked()
+                {
+                    self.request_delete();
                 }
                 ui.add(egui::Slider::new(&mut self.max_depth, 1..=12).text("Profundidade"));
                 ui.separator();
@@ -219,6 +297,9 @@ impl SnifferApp {
                     ));
                 });
             }
+            if let Some(status) = &self.status {
+                ui.colored_label(Color32::from_rgb(255, 210, 120), status);
+            }
         });
     }
 
@@ -251,12 +332,13 @@ impl SnifferApp {
         for item in &self.rects {
             let fill = cell_color(item);
             painter.rect_filled(item.rect, CornerRadius::same(2), fill);
-            painter.rect_stroke(
-                item.rect,
-                CornerRadius::same(2),
-                Stroke::new(1.0, BORDER_COLOR),
-                StrokeKind::Inside,
-            );
+            let is_selected = self.selected.as_ref() == Some(&item.path);
+            let stroke = if is_selected {
+                Stroke::new(2.0, Color32::from_rgb(255, 230, 120))
+            } else {
+                Stroke::new(1.0, BORDER_COLOR)
+            };
+            painter.rect_stroke(item.rect, CornerRadius::same(2), stroke, StrokeKind::Inside);
 
             if item.rect.width() >= LABEL_MIN_WIDTH && item.rect.height() >= LABEL_MIN_HEIGHT {
                 let cell_painter = painter.with_clip_rect(item.rect);
@@ -280,11 +362,15 @@ impl SnifferApp {
 
         let mut next_focus: Option<PathBuf> = None;
         let mut go_up = false;
-        if response.clicked()
-            && let Some(item) = hovered
-            && item.is_dir
-        {
-            next_focus = Some(item.path.clone());
+        if response.clicked() {
+            if let Some(item) = hovered {
+                self.selected = Some(item.path.clone());
+                if item.is_dir {
+                    next_focus = Some(item.path.clone());
+                }
+            } else {
+                self.selected = None;
+            }
         }
         if response.secondary_clicked() && hovered.is_some() {
             go_up = true;
@@ -309,7 +395,124 @@ fn cell_color(item: &TreemapRect) -> Color32 {
 fn tooltip(ui: &mut egui::Ui, item: &TreemapRect) {
     ui.label(egui::RichText::new(&item.name).strong());
     ui.label(format_bytes(item.size));
+    ui.label(if item.is_dir { "Pasta" } else { "Arquivo" });
     ui.label(item.path.display().to_string());
+}
+
+impl SnifferApp {
+    fn draw_file_list(&mut self, ui: &mut egui::Ui) {
+        let focus_node = find_node(&self.root, &self.focus).unwrap_or(&self.root);
+        let total = focus_node.size.max(1);
+        let mut next_focus: Option<PathBuf> = None;
+        let mut next_select: Option<PathBuf> = None;
+
+        ui.heading("Arquivos / Pastas");
+        ui.label(format!(
+            "Em foco: {} ({})",
+            focus_node.path.display(),
+            format_bytes(focus_node.size)
+        ));
+        ui.separator();
+
+        egui::ScrollArea::vertical().auto_shrink([false; 2]).show(ui, |ui| {
+            egui::Grid::new("file-list")
+                .striped(true)
+                .spacing([10.0, 4.0])
+                .show(ui, |ui| {
+                    ui.strong("Tipo");
+                    ui.strong("Nome");
+                    ui.strong("Tamanho");
+                    ui.strong("%");
+                    ui.end_row();
+
+                    for child in &focus_node.children {
+                        let selected = self.selected.as_ref() == Some(&child.path);
+                        let kind = if child.is_dir { "D" } else { "F" };
+                        let pct = (child.size as f64 / total as f64) * 100.0;
+                        let name = if selected {
+                            egui::RichText::new(&child.name)
+                                .strong()
+                                .color(Color32::from_rgb(255, 230, 120))
+                        } else {
+                            egui::RichText::new(&child.name)
+                        };
+
+                        if ui.selectable_label(selected, kind).clicked() {
+                            next_select = Some(child.path.clone());
+                        }
+                        let name_resp = ui.selectable_label(selected, name);
+                        if name_resp.double_clicked() && child.is_dir {
+                            next_focus = Some(child.path.clone());
+                        } else if name_resp.clicked() {
+                            next_select = Some(child.path.clone());
+                        }
+                        if ui
+                            .selectable_label(selected, format_bytes(child.size))
+                            .clicked()
+                        {
+                            next_select = Some(child.path.clone());
+                        }
+                        if ui.selectable_label(selected, format!("{pct:.1}%")).clicked() {
+                            next_select = Some(child.path.clone());
+                        }
+                        ui.end_row();
+                    }
+                });
+        });
+
+        if let Some(path) = next_select {
+            self.selected = Some(path);
+        }
+        if let Some(path) = next_focus {
+            self.focus = path;
+        }
+    }
+
+    fn draw_delete_confirm(&mut self, ctx: &egui::Context) {
+        let Some(path) = self.pending_delete.clone() else {
+            return;
+        };
+        let (is_dir, exists) = match std::fs::symlink_metadata(&path) {
+            Ok(meta) => (meta.file_type().is_dir(), true),
+            Err(_) => (false, false),
+        };
+        let kind = if is_dir { "pasta" } else { "arquivo" };
+        let mut close = false;
+        let mut confirm = false;
+        egui::Window::new("Confirmar exclusão")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                if exists {
+                    ui.label(format!(
+                        "Isso vai apagar permanentemente a {} \"{}\".",
+                        kind,
+                        path.display()
+                    ));
+                    ui.label("Não há lixeira. Essa ação não pode ser desfeita.");
+                } else {
+                    ui.label(format!(
+                        "O item \"{}\" não existe mais no disco.",
+                        path.display()
+                    ));
+                }
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if exists && ui.button("Excluir permanentemente").clicked() {
+                        confirm = true;
+                    }
+                    if ui.button("Cancelar").clicked() {
+                        close = true;
+                    }
+                });
+            });
+        if confirm {
+            self.confirm_delete();
+        } else if close {
+            self.pending_delete = None;
+        }
+    }
 }
 
 pub fn list_roots() -> Vec<PathBuf> {
@@ -384,6 +587,16 @@ impl eframe::App for SnifferApp {
                 .request_repaint_after(std::time::Duration::from_millis(100));
         }
         self.top_bar(ui);
+        let ctx = ui.ctx().clone();
+        egui::Panel::right("details")
+            .resizable(true)
+            .default_size(360.0)
+            .min_size(260.0)
+            .show(ui, |ui| {
+                if self.error.is_none() {
+                    self.draw_file_list(ui);
+                }
+            });
         egui::CentralPanel::default().show(ui, |ui| {
             if let Some(error) = &self.error {
                 ui.label(error);
@@ -391,5 +604,6 @@ impl eframe::App for SnifferApp {
                 self.draw_treemap(ui);
             }
         });
+        self.draw_delete_confirm(&ctx);
     }
 }
