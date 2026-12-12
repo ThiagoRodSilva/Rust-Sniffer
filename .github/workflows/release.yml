@@ -3,7 +3,7 @@ name: Release
 on:
   push:
     branches:
-      - master
+      - Master
   workflow_dispatch:
 
 permissions:
