@@ -6,6 +6,9 @@ use crate::scan::FsNode;
 /// Minimum width or height, in points, a rectangle needs to be emitted.
 pub const MIN_RECT_SIZE: f32 = 2.0;
 
+/// Reserved top strip for a directory label when space allows.
+pub const DIR_HEADER_H: f32 = 18.0;
+
 /// Hard cap on emitted rectangles to bound per-frame paint and interaction cost.
 pub const MAX_RECTS: usize = 4096;
 
@@ -104,7 +107,16 @@ fn layout(
             depth,
             rect,
         });
-        layout(child, rect, depth + 1, max_depth, min_size, out);
+        let content_rect = if child.is_dir
+            && rect.height() > DIR_HEADER_H + min_size
+            && rect.width() > min_size * 2.0
+        {
+            Rect::from_min_max(pos2(rect.left(), rect.top() + DIR_HEADER_H), rect.max)
+                .intersect(rect)
+        } else {
+            rect
+        };
+        layout(child, content_rect, depth + 1, max_depth, min_size, out);
     }
 }
 

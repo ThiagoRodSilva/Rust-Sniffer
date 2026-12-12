@@ -346,49 +346,73 @@ impl SnifferApp {
             if draw_rect.width() <= 0.0 || draw_rect.height() <= 0.0 {
                 continue;
             }
-            painter.rect_filled(draw_rect, CornerRadius::same(3), fill);
+            painter.rect_filled(draw_rect, CornerRadius::same(2), fill);
+
             let stroke = if is_selected {
                 Stroke::new(2.0, SELECT_STROKE)
             } else if is_hovered {
                 Stroke::new(1.5, HOVER_STROKE)
+            } else if item.is_dir {
+                Stroke::new(1.0, Color32::from_rgb(20, 22, 28))
             } else {
                 Stroke::new(1.0, BORDER_COLOR)
             };
-            painter.rect_stroke(draw_rect, CornerRadius::same(3), stroke, StrokeKind::Inside);
+            painter.rect_stroke(draw_rect, CornerRadius::same(2), stroke, StrokeKind::Inside);
 
-            if draw_rect.width() >= LABEL_MIN_WIDTH && draw_rect.height() >= LABEL_MIN_HEIGHT {
+            if item.is_dir && draw_rect.width() >= LABEL_MIN_WIDTH && draw_rect.height() >= 20.0 {
+                let header_h = 18.0_f32.min(draw_rect.height());
+                let header_rect =
+                    egui::Rect::from_min_max(draw_rect.min, egui::pos2(draw_rect.max.x, draw_rect.min.y + header_h));
+                painter.rect_filled(header_rect, CornerRadius::same(2), brighten(fill, 0.88));
+                painter.line_segment(
+                    [header_rect.left_bottom(), header_rect.right_bottom()],
+                    Stroke::new(1.0, Color32::from_rgba_unmultiplied(0, 0, 0, 60)),
+                );
+                let cell_painter = painter.with_clip_rect(header_rect.shrink(2.0));
+                let label = format!("{}/", item.name);
+                cell_painter.text(
+                    egui::pos2(header_rect.left() + 4.0, header_rect.center().y),
+                    egui::Align2::LEFT_CENTER,
+                    label,
+                    FontId::proportional(11.5),
+                    Color32::from_rgb(248, 250, 252),
+                );
+                let size_text = format_bytes(item.size);
+                cell_painter.text(
+                    egui::pos2(header_rect.right() - 4.0, header_rect.center().y),
+                    egui::Align2::RIGHT_CENTER,
+                    size_text,
+                    FontId::proportional(10.0),
+                    Color32::from_rgb(225, 232, 238),
+                );
+            } else if !item.is_dir && draw_rect.width() >= LABEL_MIN_WIDTH && draw_rect.height() >= LABEL_MIN_HEIGHT {
                 let cell_painter = painter.with_clip_rect(draw_rect);
-                let pad = 6.0;
+                let pad = 5.0;
                 let left = draw_rect.left() + pad;
                 let top = draw_rect.top() + pad;
                 let text_color = Color32::from_rgb(245, 248, 250);
                 let sub_color = Color32::from_rgb(220, 228, 235);
-                let label = if item.is_dir {
-                    format!("{}/", item.name)
-                } else {
-                    item.name.clone()
-                };
                 if draw_rect.height() >= LABEL_FULL_HEIGHT {
                     cell_painter.text(
                         egui::pos2(left, top),
                         egui::Align2::LEFT_TOP,
-                        label,
-                        FontId::proportional(13.0),
+                        &item.name,
+                        FontId::proportional(12.0),
                         text_color,
                     );
                     cell_painter.text(
-                        egui::pos2(left, top + 16.0),
+                        egui::pos2(left, top + 15.0),
                         egui::Align2::LEFT_TOP,
                         format_bytes(item.size),
-                        FontId::proportional(11.0),
+                        FontId::proportional(10.5),
                         sub_color,
                     );
                 } else {
                     cell_painter.text(
                         egui::pos2(left, draw_rect.center().y),
                         egui::Align2::LEFT_CENTER,
-                        label,
-                        FontId::proportional(11.0),
+                        &item.name,
+                        FontId::proportional(10.5),
                         text_color,
                     );
                 }
