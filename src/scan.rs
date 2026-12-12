@@ -208,10 +208,13 @@ fn build_tree(arena: &mut Vec<Option<Pending>>, idx: usize) -> Option<FsNode> {
     })
 }
 
-/// Sort every level of the tree by size, largest first.
+/// Sort every level of the tree: directories first, then by size descending.
 pub fn sort_recursive(node: &mut FsNode) {
-    node.children
-        .sort_by_key(|child| std::cmp::Reverse(child.size));
+    node.children.sort_by(|a, b| {
+        b.is_dir
+            .cmp(&a.is_dir)
+            .then_with(|| b.size.cmp(&a.size))
+    });
     for child in &mut node.children {
         sort_recursive(child);
     }
@@ -285,22 +288,22 @@ mod tests {
     }
 
     #[test]
-    fn sort_recursive_orders_every_level() {
+    fn sort_recursive_orders_dirs_first_then_size() {
+        let mut bigfile = FsNode::new(PathBuf::from("bigfile"), false);
+        bigfile.size = 900;
         let mut root = node(
             "root",
-            600,
+            1000,
             vec![
-                node(
-                    "small",
-                    100,
-                    vec![node("a", 10, vec![]), node("b", 90, vec![])],
-                ),
+                bigfile,
+                node("small", 100, vec![node("a", 10, vec![]), node("b", 90, vec![])]),
                 node("large", 500, vec![]),
             ],
         );
         sort_recursive(&mut root);
         assert_eq!(root.children[0].name, "large");
         assert_eq!(root.children[1].name, "small");
+        assert_eq!(root.children[2].name, "bigfile");
         assert_eq!(root.children[1].children[0].name, "b");
         assert_eq!(root.children[1].children[1].name, "a");
     }

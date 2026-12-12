@@ -358,29 +358,36 @@ impl SnifferApp {
 
             if draw_rect.width() >= LABEL_MIN_WIDTH && draw_rect.height() >= LABEL_MIN_HEIGHT {
                 let cell_painter = painter.with_clip_rect(draw_rect);
-                let center = draw_rect.center();
+                let pad = 6.0;
+                let left = draw_rect.left() + pad;
+                let top = draw_rect.top() + pad;
                 let text_color = Color32::from_rgb(245, 248, 250);
                 let sub_color = Color32::from_rgb(220, 228, 235);
+                let label = if item.is_dir {
+                    format!("{}/", item.name)
+                } else {
+                    item.name.clone()
+                };
                 if draw_rect.height() >= LABEL_FULL_HEIGHT {
                     cell_painter.text(
-                        egui::pos2(center.x, center.y - 8.0),
-                        egui::Align2::CENTER_CENTER,
-                        &item.name,
-                        FontId::proportional(12.0),
+                        egui::pos2(left, top),
+                        egui::Align2::LEFT_TOP,
+                        label,
+                        FontId::proportional(13.0),
                         text_color,
                     );
                     cell_painter.text(
-                        egui::pos2(center.x, center.y + 8.0),
-                        egui::Align2::CENTER_CENTER,
+                        egui::pos2(left, top + 16.0),
+                        egui::Align2::LEFT_TOP,
                         format_bytes(item.size),
                         FontId::proportional(11.0),
                         sub_color,
                     );
                 } else {
                     cell_painter.text(
-                        center,
-                        egui::Align2::CENTER_CENTER,
-                        &item.name,
+                        egui::pos2(left, draw_rect.center().y),
+                        egui::Align2::LEFT_CENTER,
+                        label,
                         FontId::proportional(11.0),
                         text_color,
                     );
@@ -461,37 +468,70 @@ impl SnifferApp {
                     ui.strong("%");
                     ui.end_row();
 
-                    for child in &focus_node.children {
-                        let selected = self.selected.as_ref() == Some(&child.path);
-                        let kind = if child.is_dir { "D" } else { "F" };
-                        let pct = (child.size as f64 / total as f64) * 100.0;
-                        let name = if selected {
-                            egui::RichText::new(&child.name)
-                                .strong()
-                                .color(Color32::from_rgb(255, 230, 120))
-                        } else {
-                            egui::RichText::new(&child.name)
+                    let draw_row =
+                        |ui: &mut egui::Ui,
+                         child: &FsNode,
+                         next_focus: &mut Option<PathBuf>,
+                         next_select: &mut Option<PathBuf>| {
+                            let selected = self.selected.as_ref() == Some(&child.path);
+                            let kind = if child.is_dir { "D" } else { "F" };
+                            let pct = (child.size as f64 / total as f64) * 100.0;
+                            let display_name = if child.is_dir {
+                                format!("{}/", child.name)
+                            } else {
+                                child.name.clone()
+                            };
+                            let name = if selected {
+                                egui::RichText::new(display_name)
+                                    .strong()
+                                    .color(Color32::from_rgb(255, 230, 120))
+                            } else {
+                                egui::RichText::new(display_name)
+                            };
+
+                            if ui.selectable_label(selected, kind).clicked() {
+                                *next_select = Some(child.path.clone());
+                            }
+                            let name_resp = ui.selectable_label(selected, name);
+                            if name_resp.double_clicked() && child.is_dir {
+                                *next_focus = Some(child.path.clone());
+                            } else if name_resp.clicked() {
+                                *next_select = Some(child.path.clone());
+                            }
+                            if ui
+                                .selectable_label(selected, format_bytes(child.size))
+                                .clicked()
+                            {
+                                *next_select = Some(child.path.clone());
+                            }
+                            if ui.selectable_label(selected, format!("{pct:.1}%")).clicked() {
+                                *next_select = Some(child.path.clone());
+                            }
+                            ui.end_row();
                         };
 
-                        if ui.selectable_label(selected, kind).clicked() {
-                            next_select = Some(child.path.clone());
-                        }
-                        let name_resp = ui.selectable_label(selected, name);
-                        if name_resp.double_clicked() && child.is_dir {
-                            next_focus = Some(child.path.clone());
-                        } else if name_resp.clicked() {
-                            next_select = Some(child.path.clone());
-                        }
-                        if ui
-                            .selectable_label(selected, format_bytes(child.size))
-                            .clicked()
-                        {
-                            next_select = Some(child.path.clone());
-                        }
-                        if ui.selectable_label(selected, format!("{pct:.1}%")).clicked() {
-                            next_select = Some(child.path.clone());
-                        }
+                    let (dirs, files): (Vec<&FsNode>, Vec<&FsNode>) =
+                        focus_node.children.iter().partition(|c| c.is_dir);
+
+                    if !dirs.is_empty() {
+                        ui.label(egui::RichText::new("Pastas").strong());
+                        ui.label("");
+                        ui.label("");
+                        ui.label("");
                         ui.end_row();
+                        for child in dirs {
+                            draw_row(ui, child, &mut next_focus, &mut next_select);
+                        }
+                    }
+                    if !files.is_empty() {
+                        ui.label(egui::RichText::new("Arquivos").strong());
+                        ui.label("");
+                        ui.label("");
+                        ui.label("");
+                        ui.end_row();
+                        for child in files {
+                            draw_row(ui, child, &mut next_focus, &mut next_select);
+                        }
                     }
                 });
         });
