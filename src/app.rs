@@ -9,16 +9,19 @@ use crate::scan::{FsNode, ScanMsg, find_node, format_bytes, scan_directory_with_
 use crate::treemap::{MIN_RECT_SIZE, TreemapRect, compute_treemap};
 
 const DIR_COLORS: [Color32; 5] = [
-    Color32::from_rgb(69, 123, 157),
-    Color32::from_rgb(29, 53, 87),
-    Color32::from_rgb(16, 71, 92),
-    Color32::from_rgb(87, 117, 144),
-    Color32::from_rgb(111, 143, 175),
+    Color32::from_rgb(56, 108, 176),
+    Color32::from_rgb(34, 87, 122),
+    Color32::from_rgb(26, 117, 96),
+    Color32::from_rgb(90, 82, 150),
+    Color32::from_rgb(44, 120, 150),
 ];
-const FILE_COLOR: Color32 = Color32::from_rgb(168, 218, 220);
-const BORDER_COLOR: Color32 = Color32::from_rgb(20, 20, 24);
-const LABEL_MIN_WIDTH: f32 = 60.0;
+const FILE_COLOR: Color32 = Color32::from_rgb(86, 170, 150);
+const BORDER_COLOR: Color32 = Color32::from_rgb(34, 36, 44);
+const SELECT_STROKE: Color32 = Color32::from_rgb(255, 220, 90);
+const HOVER_STROKE: Color32 = Color32::from_rgb(240, 240, 245);
+const LABEL_MIN_WIDTH: f32 = 56.0;
 const LABEL_MIN_HEIGHT: f32 = 18.0;
+const LABEL_FULL_HEIGHT: f32 = 38.0;
 
 pub struct SnifferApp {
     root: FsNode,
@@ -329,34 +332,59 @@ impl SnifferApp {
         }
 
         let painter = ui.painter();
+        let hovered_path = hovered.map(|item| item.path.clone());
         for item in &self.rects {
-            let fill = cell_color(item);
-            painter.rect_filled(item.rect, CornerRadius::same(2), fill);
             let is_selected = self.selected.as_ref() == Some(&item.path);
+            let is_hovered = hovered_path.as_ref() == Some(&item.path);
+            let mut fill = cell_color(item);
+            if is_hovered {
+                fill = brighten(fill, 1.12);
+            } else if is_selected {
+                fill = brighten(fill, 1.08);
+            }
+            let draw_rect = item.rect.shrink(1.0);
+            if draw_rect.width() <= 0.0 || draw_rect.height() <= 0.0 {
+                continue;
+            }
+            painter.rect_filled(draw_rect, CornerRadius::same(3), fill);
             let stroke = if is_selected {
-                Stroke::new(2.0, Color32::from_rgb(255, 230, 120))
+                Stroke::new(2.0, SELECT_STROKE)
+            } else if is_hovered {
+                Stroke::new(1.5, HOVER_STROKE)
             } else {
                 Stroke::new(1.0, BORDER_COLOR)
             };
-            painter.rect_stroke(item.rect, CornerRadius::same(2), stroke, StrokeKind::Inside);
+            painter.rect_stroke(draw_rect, CornerRadius::same(3), stroke, StrokeKind::Inside);
 
-            if item.rect.width() >= LABEL_MIN_WIDTH && item.rect.height() >= LABEL_MIN_HEIGHT {
-                let cell_painter = painter.with_clip_rect(item.rect);
-                let center = item.rect.center();
-                cell_painter.text(
-                    egui::pos2(center.x, center.y - 8.0),
-                    egui::Align2::CENTER_CENTER,
-                    &item.name,
-                    FontId::proportional(12.0),
-                    Color32::WHITE,
-                );
-                cell_painter.text(
-                    egui::pos2(center.x, center.y + 8.0),
-                    egui::Align2::CENTER_CENTER,
-                    format_bytes(item.size),
-                    FontId::proportional(11.0),
-                    Color32::from_gray(220),
-                );
+            if draw_rect.width() >= LABEL_MIN_WIDTH && draw_rect.height() >= LABEL_MIN_HEIGHT {
+                let cell_painter = painter.with_clip_rect(draw_rect);
+                let center = draw_rect.center();
+                let text_color = Color32::from_rgb(245, 248, 250);
+                let sub_color = Color32::from_rgb(220, 228, 235);
+                if draw_rect.height() >= LABEL_FULL_HEIGHT {
+                    cell_painter.text(
+                        egui::pos2(center.x, center.y - 8.0),
+                        egui::Align2::CENTER_CENTER,
+                        &item.name,
+                        FontId::proportional(12.0),
+                        text_color,
+                    );
+                    cell_painter.text(
+                        egui::pos2(center.x, center.y + 8.0),
+                        egui::Align2::CENTER_CENTER,
+                        format_bytes(item.size),
+                        FontId::proportional(11.0),
+                        sub_color,
+                    );
+                } else {
+                    cell_painter.text(
+                        center,
+                        egui::Align2::CENTER_CENTER,
+                        &item.name,
+                        FontId::proportional(11.0),
+                        text_color,
+                    );
+                }
             }
         }
 
@@ -390,6 +418,14 @@ fn cell_color(item: &TreemapRect) -> Color32 {
     } else {
         FILE_COLOR
     }
+}
+
+fn brighten(color: Color32, factor: f32) -> Color32 {
+    Color32::from_rgb(
+        ((color.r() as f32) * factor).min(255.0) as u8,
+        ((color.g() as f32) * factor).min(255.0) as u8,
+        ((color.b() as f32) * factor).min(255.0) as u8,
+    )
 }
 
 fn tooltip(ui: &mut egui::Ui, item: &TreemapRect) {
