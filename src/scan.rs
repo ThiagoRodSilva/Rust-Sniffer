@@ -2,6 +2,15 @@ use jwalk::WalkDir;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::Sender;
+
+const PROGRESS_EVERY: u64 = 256;
+
+#[derive(Debug)]
+pub enum ScanMsg {
+    Progress { entries: u64, bytes: u64 },
+    Done { root: FsNode, skipped: u64 },
+}
 
 /// A node in the scanned file system tree.
 ///
@@ -42,10 +51,20 @@ struct Pending {
 /// Unreadable files and directories are skipped and simply do not contribute
 /// to the total. A missing or empty root yields a node with `size == 0`.
 /// The returned count is the number of entries skipped for that reason.
-/// Stops early when `cancel` becomes true.
+/// Stops early when `cancel` becomes true. Progress sent every ~256 entries.
 pub fn scan_directory(root_path: &Path, cancel: &AtomicBool) -> (FsNode, u64) {
+    scan_directory_with_progress(root_path, cancel, None)
+}
+
+pub fn scan_directory_with_progress(
+    root_path: &Path,
+    cancel: &AtomicBool,
+    progress: Option<Sender<ScanMsg>>,
+) -> (FsNode, u64) {
     let root = FsNode::new(root_path.to_path_buf(), root_path.is_dir());
     let mut skipped = 0u64;
+    let mut entries_seen: u64 = 0;
+    let mut bytes_seen: u64 = 0;
 
     let mut arena: Vec<Option<Pending>> = vec![Some(Pending {
         node: root,
@@ -102,6 +121,17 @@ pub fn scan_directory(root_path: &Path, cancel: &AtomicBool) -> (FsNode, u64) {
                 }
             }
         };
+
+        entries_seen += 1;
+        bytes_seen = bytes_seen.saturating_add(size);
+        if entries_seen % PROGRESS_EVERY == 0
+            && let Some(tx) = &progress
+        {
+            let _ = tx.send(ScanMsg::Progress {
+                entries: entries_seen,
+                bytes: bytes_seen,
+            });
+        }
 
         let idx = arena.len();
         let mut node = FsNode::new(path.clone(), is_dir);

@@ -10,7 +10,10 @@ fn main() -> eframe::Result<()> {
     let root = std::env::args_os()
         .nth(1)
         .map(PathBuf::from)
-        .or_else(|| std::env::current_dir().ok())
+        .or_else(|| {
+            let roots = app::list_roots();
+            roots.into_iter().next()
+        })
         .unwrap_or_else(|| PathBuf::from("."));
 
     let options = eframe::NativeOptions {

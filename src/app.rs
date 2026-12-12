@@ -5,7 +5,7 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 
 use eframe::egui::{self, Color32, CornerRadius, FontId, Stroke, StrokeKind};
 
-use crate::scan::{FsNode, find_node, format_bytes, scan_directory};
+use crate::scan::{FsNode, ScanMsg, find_node, format_bytes, scan_directory_with_progress};
 use crate::treemap::{MIN_RECT_SIZE, TreemapRect, compute_treemap};
 
 const DIR_COLORS: [Color32; 5] = [
@@ -26,11 +26,14 @@ pub struct SnifferApp {
     focus: PathBuf,
     /// Directory that "Reescanear" scans and that zooming cannot escape.
     scan_root: PathBuf,
+    roots: Vec<PathBuf>,
     max_depth: usize,
-    scan_rx: Option<Receiver<(FsNode, u64)>>,
+    scan_rx: Option<Receiver<ScanMsg>>,
     scan_cancel: Arc<AtomicBool>,
     scanning: bool,
     skipped: u64,
+    progress_entries: u64,
+    progress_bytes: u64,
     error: Option<String>,
     rects: Vec<TreemapRect>,
     rects_key: Option<(PathBuf, usize, egui::Rect)>,
@@ -46,16 +49,23 @@ impl SnifferApp {
         } else {
             scan_root
         };
+        let mut roots = list_roots();
+        if !roots.iter().any(|p| p == &scan_root) {
+            roots.insert(0, scan_root.clone());
+        }
         let is_dir = scan_root.is_dir();
         let mut app = Self {
             root: FsNode::new(scan_root.clone(), is_dir),
             focus: scan_root.clone(),
             scan_root,
+            roots,
             max_depth: 4,
             scan_rx: None,
             scan_cancel: Arc::new(AtomicBool::new(false)),
             scanning: false,
             skipped: 0,
+            progress_entries: 0,
+            progress_bytes: 0,
             error: None,
             rects: Vec::new(),
             rects_key: None,
@@ -78,12 +88,14 @@ impl SnifferApp {
         let cancel = Arc::new(AtomicBool::new(false));
         self.scan_cancel = Arc::clone(&cancel);
         std::thread::spawn(move || {
-            let result = scan_directory(&path, &cancel);
-            let _ = tx.send(result);
+            let (root, skipped) = scan_directory_with_progress(&path, &cancel, Some(tx.clone()));
+            let _ = tx.send(ScanMsg::Done { root, skipped });
         });
         self.scan_rx = Some(rx);
         self.scanning = true;
         self.skipped = 0;
+        self.progress_entries = 0;
+        self.progress_bytes = 0;
         self.error = None;
     }
 
@@ -94,22 +106,32 @@ impl SnifferApp {
     }
 
     fn poll_scan(&mut self) {
-        let received = self.scan_rx.as_ref().map(|rx| rx.try_recv());
-        match received {
-            Some(Ok((node, skipped))) => {
-                self.root = node;
-                self.focus = self.root.path.clone();
-                self.skipped = skipped;
-                self.scan_rx = None;
-                self.scanning = false;
-                self.rects_key = None;
+        let Some(rx) = self.scan_rx.as_ref() else {
+            return;
+        };
+        loop {
+            match rx.try_recv() {
+                Ok(ScanMsg::Progress { entries, bytes }) => {
+                    self.progress_entries = entries;
+                    self.progress_bytes = bytes;
+                }
+                Ok(ScanMsg::Done { root, skipped }) => {
+                    self.root = root;
+                    self.focus = self.root.path.clone();
+                    self.skipped = skipped;
+                    self.scan_rx = None;
+                    self.scanning = false;
+                    self.rects_key = None;
+                    break;
+                }
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => {
+                    self.scan_rx = None;
+                    self.scanning = false;
+                    self.error = Some("A varredura falhou".to_string());
+                    break;
+                }
             }
-            Some(Err(TryRecvError::Disconnected)) => {
-                self.scan_rx = None;
-                self.scanning = false;
-                self.error = Some("A varredura falhou".to_string());
-            }
-            _ => {}
         }
     }
 
@@ -122,6 +144,24 @@ impl SnifferApp {
                 self.focus = parent.to_path_buf();
             }
             _ => self.focus = self.scan_root.clone(),
+        }
+    }
+
+    fn select_root(&mut self, root: PathBuf) {
+        if root == self.scan_root {
+            return;
+        }
+        self.cancel_scan();
+        self.scan_root = root.clone();
+        self.focus = root.clone();
+        self.root = FsNode::new(root.clone(), root.is_dir());
+        self.rects.clear();
+        self.rects_key = None;
+        self.error = None;
+        if root.is_dir() {
+            self.start_scan();
+        } else {
+            self.error = Some(format!("{} não é um diretório", root.display()));
         }
     }
 
@@ -143,18 +183,42 @@ impl SnifferApp {
                 }
                 ui.add(egui::Slider::new(&mut self.max_depth, 1..=12).text("Profundidade"));
                 ui.separator();
+                ui.label("Disco:");
+                let mut selected = self.scan_root.clone();
+                egui::ComboBox::from_id_salt("disk-select")
+                    .selected_text(self.scan_root.display().to_string())
+                    .show_ui(ui, |ui| {
+                        for root in &self.roots {
+                            ui.selectable_value(&mut selected, root.clone(), root.display().to_string());
+                        }
+                    });
+                if selected != self.scan_root {
+                    self.select_root(selected);
+                }
+                ui.separator();
                 ui.label(format!("Foco: {}", self.focus.display()));
                 if self.skipped > 0 {
                     ui.label(format!("{} entradas ignoradas", self.skipped));
                 }
-                if self.scanning {
+            });
+            if self.scanning {
+                ui.horizontal(|ui| {
                     if ui.button("Cancelar").clicked() {
                         self.cancel_scan();
                     }
-                    ui.spinner();
-                    ui.label("Varrendo...");
-                }
-            });
+                    ui.add(
+                        egui::ProgressBar::new(0.0)
+                            .desired_width(220.0)
+                            .animate(true)
+                            .text("Varrendo..."),
+                    );
+                    ui.label(format!(
+                        "{} itens · {} vistos",
+                        self.progress_entries,
+                        format_bytes(self.progress_bytes)
+                    ));
+                });
+            }
         });
     }
 
@@ -246,6 +310,70 @@ fn tooltip(ui: &mut egui::Ui, item: &TreemapRect) {
     ui.label(egui::RichText::new(&item.name).strong());
     ui.label(format_bytes(item.size));
     ui.label(item.path.display().to_string());
+}
+
+pub fn list_roots() -> Vec<PathBuf> {
+    let mut roots: Vec<PathBuf> = Vec::new();
+
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(mounts) = std::fs::read_to_string("/proc/mounts") {
+            let ok_fs = [
+                "ext4", "ext3", "ext2", "xfs", "btrfs", "ntfs", "vfat", "exfat", "fuseblk", "ntfs3",
+                "apfs", "hfs", "zfs",
+            ];
+            for line in mounts.lines() {
+                let mut parts = line.split_whitespace();
+                let _dev = parts.next();
+                let Some(mount) = parts.next() else { continue };
+                let Some(fs) = parts.next() else { continue };
+                if !ok_fs.contains(&fs) {
+                    continue;
+                }
+                let path = PathBuf::from(mount.replace("\\040", " "));
+                if path.starts_with("/snap") || path.starts_with("/boot") {
+                    continue;
+                }
+                if path.is_dir() && !roots.contains(&path) {
+                    roots.push(path);
+                }
+            }
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        for letter in b'A'..=b'Z' {
+            let path = PathBuf::from(format!("{}:\\", letter as char));
+            if path.exists() {
+                roots.push(path);
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let root = PathBuf::from("/");
+        if root.is_dir() {
+            roots.push(root);
+        }
+        if let Ok(entries) = std::fs::read_dir("/Volumes") {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() && !roots.contains(&path) {
+                    roots.push(path);
+                }
+            }
+        }
+    }
+
+    let root = PathBuf::from("/");
+    if root.is_dir() && !roots.contains(&root) {
+        roots.insert(0, root);
+    }
+    roots.sort();
+    roots.dedup();
+    roots
 }
 
 impl eframe::App for SnifferApp {
