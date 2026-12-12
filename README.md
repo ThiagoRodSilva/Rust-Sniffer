@@ -1,39 +1,43 @@
 # Rust-Sniffer
 
-Desktop disk-usage viewer. Scans a directory and draws a zoomable treemap of its
-contents by size.
+Visualizador de uso de disco para desktop. Varre um diretório e desenha um
+treemap com zoom do seu conteúdo por tamanho.
 
-## Run
+## Executar
 
 ```sh
-cargo run -- <directory>
+cargo run -- <diretório>
 ```
 
-Without an argument it scans the current directory. Scanning runs in the
-background; symlinks are not followed.
+Sem argumento, varre o diretório atual. A varredura roda em segundo plano;
+links simbólicos não são seguidos.
 
-## Controls
+## Controles
 
-- Left click a directory cell: zoom into it.
-- Right click any cell: go up one level.
-- Depth slider: 1 to 12 rendered levels.
-- Cancel: stop the current scan.
-- Hover a cell: full path and size.
+- Clique esquerdo numa célula de diretório: entra nela.
+- Clique direito em qualquer célula: sobe um nível.
+- Slider de profundidade: 1 a 12 níveis renderizados.
+- Cancelar: para a varredura atual.
+- Passar o mouse sobre uma célula: caminho completo e tamanho.
 
-## Build
+## Compilar
 
 ```sh
 cargo build --release
 ```
 
-The binary is `target/release/rust-sniffer` (`rust-sniffer.exe` on Windows).
+O binário é `target/release/rust-sniffer` (`rust-sniffer.exe` no Windows).
 
 ## Release
 
-Every push to the `Master` branch builds Windows x86_64 and ARM64 zips and
-replaces the `latest` GitHub release. The publish step is skipped when the
-commit is no longer the tip of `Master`.
+Cada push para a branch `Master` compila zips Windows x86_64 e ARM64 e
+substitui a release `latest` do GitHub. A etapa de publicação é ignorada quando
+o commit não é mais o topo de `Master`.
 
-## License
+## Licença
 
-MIT. See [LICENSE](LICENSE).
+MIT. Veja [LICENSE](LICENSE).
+
+## Doações
+
+Apoie o projeto: [doar via Asaas](https://www.asaas.com/000/c/rw8w776w2ta2siqz)
