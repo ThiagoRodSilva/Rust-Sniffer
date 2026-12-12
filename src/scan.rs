@@ -1,6 +1,7 @@
 use jwalk::WalkDir;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// A node in the scanned file system tree.
 ///
@@ -16,7 +17,11 @@ pub struct FsNode {
 }
 
 impl FsNode {
-    pub fn new(name: String, path: PathBuf, is_dir: bool) -> Self {
+    pub fn new(path: PathBuf, is_dir: bool) -> Self {
+        let name = path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path.display().to_string());
         Self {
             name,
             path,
@@ -36,12 +41,11 @@ struct Pending {
 ///
 /// Unreadable files and directories are skipped and simply do not contribute
 /// to the total. A missing or empty root yields a node with `size == 0`.
-pub fn scan_directory(root_path: &Path) -> FsNode {
-    let root_name = root_path
-        .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_else(|| root_path.display().to_string());
-    let root = FsNode::new(root_name, root_path.to_path_buf(), root_path.is_dir());
+/// The returned count is the number of entries skipped for that reason.
+/// Stops early when `cancel` becomes true.
+pub fn scan_directory(root_path: &Path, cancel: &AtomicBool) -> (FsNode, u64) {
+    let root = FsNode::new(root_path.to_path_buf(), root_path.is_dir());
+    let mut skipped = 0u64;
 
     let mut arena: Vec<Option<Pending>> = vec![Some(Pending {
         node: root,
@@ -54,9 +58,15 @@ pub fn scan_directory(root_path: &Path) -> FsNode {
     let mut order: Vec<(usize, usize)> = Vec::new();
 
     for entry in WalkDir::new(root_path).follow_links(false) {
+        if cancel.load(Ordering::Relaxed) {
+            break;
+        }
         let entry = match entry {
             Ok(entry) => entry,
-            Err(_) => continue,
+            Err(_) => {
+                skipped += 1;
+                continue;
+            }
         };
         let path = entry.path();
         let file_type = entry.file_type();
@@ -64,9 +74,13 @@ pub fn scan_directory(root_path: &Path) -> FsNode {
         if path == root_path {
             // The root is already in the arena; only a file root carries size.
             if file_type.is_file() {
-                let size = entry.metadata().map(|meta| meta.len()).unwrap_or(0);
-                if let Some(root) = arena[0].as_mut() {
-                    root.node.size = size;
+                match entry.metadata() {
+                    Ok(meta) => {
+                        if let Some(root) = arena[0].as_mut() {
+                            root.node.size = meta.len();
+                        }
+                    }
+                    Err(_) => skipped += 1,
                 }
             }
             continue;
@@ -80,15 +94,17 @@ pub fn scan_directory(root_path: &Path) -> FsNode {
         let size = if is_dir {
             0
         } else {
-            entry.metadata().map(|meta| meta.len()).unwrap_or(0)
+            match entry.metadata() {
+                Ok(meta) => meta.len(),
+                Err(_) => {
+                    skipped += 1;
+                    0
+                }
+            }
         };
-        let name = path
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_default();
 
         let idx = arena.len();
-        let mut node = FsNode::new(name, path.clone(), is_dir);
+        let mut node = FsNode::new(path.clone(), is_dir);
         node.size = size;
         arena.push(Some(Pending {
             node,
@@ -139,18 +155,13 @@ pub fn scan_directory(root_path: &Path) -> FsNode {
         }
     }
 
-    let mut root = build_tree(&mut arena, 0).unwrap_or_else(|| {
-        FsNode::new(
-            root_path
-                .file_name()
-                .map(|name| name.to_string_lossy().into_owned())
-                .unwrap_or_else(|| root_path.display().to_string()),
-            root_path.to_path_buf(),
-            root_path.is_dir(),
-        )
-    });
+    drop(index);
+    drop(order);
+
+    let mut root = build_tree(&mut arena, 0)
+        .unwrap_or_else(|| FsNode::new(root_path.to_path_buf(), root_path.is_dir()));
     sort_recursive(&mut root);
-    root
+    (root, skipped)
 }
 
 fn build_tree(arena: &mut Vec<Option<Pending>>, idx: usize) -> Option<FsNode> {
@@ -186,15 +197,20 @@ pub fn find_node<'a>(root: &'a FsNode, target: &Path) -> Option<&'a FsNode> {
         .find_map(|child| find_node(child, target))
 }
 
-/// Format a byte count using binary units up to TB.
+/// Format a byte count using binary units up to EB.
 pub fn format_bytes(bytes: u64) -> String {
-    const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
+    const UNITS: [&str; 7] = ["B", "KB", "MB", "GB", "TB", "PB", "EB"];
     if bytes < 1024 {
         return format!("{bytes} B");
     }
     let mut value = bytes as f64;
     let mut unit = 0;
     while value >= 1024.0 && unit < UNITS.len() - 1 {
+        value /= 1024.0;
+        unit += 1;
+    }
+    // Rounding can push the value back to 1024.0; step up one more unit.
+    if (value * 10.0).round() >= 10240.0 && unit < UNITS.len() - 1 {
         value /= 1024.0;
         unit += 1;
     }
@@ -205,6 +221,7 @@ pub fn format_bytes(bytes: u64) -> String {
 mod tests {
     use super::*;
     use std::fs;
+    use std::sync::atomic::AtomicBool;
     use std::time::{SystemTime, UNIX_EPOCH};
 
     fn unique_dir(tag: &str) -> PathBuf {
@@ -231,7 +248,7 @@ mod tests {
     }
 
     fn node(name: &str, size: u64, children: Vec<FsNode>) -> FsNode {
-        let mut node = FsNode::new(name.to_string(), PathBuf::from(name), true);
+        let mut node = FsNode::new(PathBuf::from(name), true);
         node.size = size;
         node.children = children;
         node
@@ -266,8 +283,9 @@ mod tests {
         write_file(&root.join("beta").join("nested").join("b.bin"), 200);
         fs::create_dir_all(root.join("empty")).expect("create empty dir");
 
-        let tree = scan_directory(&root);
+        let (tree, skipped) = scan_directory(&root, &AtomicBool::new(false));
 
+        assert_eq!(skipped, 0);
         assert_eq!(tree.size, 350);
         assert_eq!(tree.children.len(), 4);
         assert_eq!(tree.children[0].name, "beta");
@@ -295,7 +313,7 @@ mod tests {
                 .map(|duration| duration.as_nanos())
                 .unwrap_or(0)
         ));
-        let tree = scan_directory(&path);
+        let (tree, _) = scan_directory(&path, &AtomicBool::new(false));
         assert_eq!(tree.size, 0);
         assert!(tree.children.is_empty());
     }
@@ -303,9 +321,32 @@ mod tests {
     #[test]
     fn scan_empty_directory_yields_empty_root() {
         let root = unique_dir("empty");
-        let tree = scan_directory(&root);
+        let (tree, _) = scan_directory(&root, &AtomicBool::new(false));
         assert_eq!(tree.size, 0);
         assert!(tree.children.is_empty());
+        fs::remove_dir_all(&root).expect("cleanup");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scan_skips_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let root = unique_dir("symlink");
+        write_file(&root.join("real.txt"), 30);
+        symlink(root.join("real.txt"), root.join("file-link")).expect("file symlink");
+        symlink(&root, root.join("dir-link")).expect("dir symlink");
+
+        let (tree, skipped) = scan_directory(&root, &AtomicBool::new(false));
+
+        assert_eq!(skipped, 0);
+        assert_eq!(tree.size, 30);
+        assert!(
+            tree.children
+                .iter()
+                .all(|child| child.name != "file-link" && child.name != "dir-link")
+        );
+
         fs::remove_dir_all(&root).expect("cleanup");
     }
 
@@ -339,5 +380,8 @@ mod tests {
         assert_eq!(format_bytes(1024 * 1024), "1.0 MB");
         assert_eq!(format_bytes(3 * 1024 * 1024 * 1024), "3.0 GB");
         assert_eq!(format_bytes(2 * 1024u64.pow(4)), "2.0 TB");
+        assert_eq!(format_bytes(1024 * 1024 - 1), "1.0 MB");
+        assert_eq!(format_bytes(1024u64.pow(5) - 1), "1.0 PB");
+        assert_eq!(format_bytes(u64::MAX), "16.0 EB");
     }
 }

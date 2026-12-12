@@ -1,4 +1,6 @@
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 
 use eframe::egui::{self, Color32, CornerRadius, FontId, Stroke, StrokeKind};
@@ -25,51 +27,87 @@ pub struct SnifferApp {
     /// Directory that "Reescanear" scans and that zooming cannot escape.
     scan_root: PathBuf,
     max_depth: usize,
-    scan_rx: Option<Receiver<FsNode>>,
+    scan_rx: Option<Receiver<(FsNode, u64)>>,
+    scan_cancel: Arc<AtomicBool>,
     scanning: bool,
+    skipped: u64,
+    error: Option<String>,
+    rects: Vec<TreemapRect>,
+    rects_key: Option<(PathBuf, usize, egui::Rect)>,
 }
 
 impl SnifferApp {
     pub fn new(scan_root: PathBuf) -> Self {
-        let name = scan_root
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_else(|| scan_root.display().to_string());
+        let scan_root = if std::fs::symlink_metadata(&scan_root)
+            .map(|meta| meta.file_type().is_symlink())
+            .unwrap_or(false)
+        {
+            std::fs::canonicalize(&scan_root).unwrap_or(scan_root)
+        } else {
+            scan_root
+        };
+        let is_dir = scan_root.is_dir();
         let mut app = Self {
-            root: FsNode::new(name, scan_root.clone(), true),
+            root: FsNode::new(scan_root.clone(), is_dir),
             focus: scan_root.clone(),
             scan_root,
             max_depth: 4,
             scan_rx: None,
+            scan_cancel: Arc::new(AtomicBool::new(false)),
             scanning: false,
+            skipped: 0,
+            error: None,
+            rects: Vec::new(),
+            rects_key: None,
         };
-        app.start_scan();
+        if is_dir {
+            app.start_scan();
+        } else {
+            app.error = Some(format!("{} não é um diretório", app.scan_root.display()));
+        }
         app
     }
 
     fn start_scan(&mut self) {
+        if !self.scan_root.is_dir() {
+            self.error = Some(format!("{} não é um diretório", self.scan_root.display()));
+            return;
+        }
         let (tx, rx) = mpsc::channel();
         let path = self.scan_root.clone();
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.scan_cancel = Arc::clone(&cancel);
         std::thread::spawn(move || {
-            let node = scan_directory(&path);
-            let _ = tx.send(node);
+            let result = scan_directory(&path, &cancel);
+            let _ = tx.send(result);
         });
         self.scan_rx = Some(rx);
         self.scanning = true;
+        self.skipped = 0;
+        self.error = None;
+    }
+
+    fn cancel_scan(&mut self) {
+        self.scan_cancel.store(true, Ordering::Relaxed);
+        self.scan_rx = None;
+        self.scanning = false;
     }
 
     fn poll_scan(&mut self) {
         let received = self.scan_rx.as_ref().map(|rx| rx.try_recv());
         match received {
-            Some(Ok(node)) => {
+            Some(Ok((node, skipped))) => {
                 self.root = node;
                 self.focus = self.root.path.clone();
+                self.skipped = skipped;
                 self.scan_rx = None;
                 self.scanning = false;
+                self.rects_key = None;
             }
             Some(Err(TryRecvError::Disconnected)) => {
                 self.scan_rx = None;
                 self.scanning = false;
+                self.error = Some("A varredura falhou".to_string());
             }
             _ => {}
         }
@@ -106,7 +144,13 @@ impl SnifferApp {
                 ui.add(egui::Slider::new(&mut self.max_depth, 1..=12).text("Profundidade"));
                 ui.separator();
                 ui.label(format!("Foco: {}", self.focus.display()));
+                if self.skipped > 0 {
+                    ui.label(format!("{} entradas ignoradas", self.skipped));
+                }
                 if self.scanning {
+                    if ui.button("Cancelar").clicked() {
+                        self.cancel_scan();
+                    }
                     ui.spinner();
                     ui.label("Varrendo...");
                 }
@@ -120,19 +164,27 @@ impl SnifferApp {
             return;
         }
 
-        let rects = {
+        let key = (self.focus.clone(), self.max_depth, area);
+        if self.rects_key.as_ref() != Some(&key) {
             let focus_node = find_node(&self.root, &self.focus).unwrap_or(&self.root);
             if focus_node.path != self.focus {
                 self.focus = focus_node.path.clone();
             }
-            compute_treemap(focus_node, area, self.max_depth, MIN_RECT_SIZE)
-        };
+            self.rects = compute_treemap(focus_node, area, self.max_depth, MIN_RECT_SIZE);
+            self.rects_key = Some((self.focus.clone(), self.max_depth, area));
+        }
+
+        let response = ui.allocate_rect(area, egui::Sense::click());
+        let hovered = response
+            .hover_pos()
+            .and_then(|pos| self.rects.iter().rev().find(|item| item.rect.contains(pos)));
+
+        if let Some(item) = hovered {
+            response.clone().on_hover_ui(|ui| tooltip(ui, item));
+        }
 
         let painter = ui.painter();
-        let mut next_focus: Option<PathBuf> = None;
-        let mut go_up = false;
-
-        for (index, item) in rects.iter().enumerate() {
+        for item in &self.rects {
             let fill = cell_color(item);
             painter.rect_filled(item.rect, CornerRadius::same(2), fill);
             painter.rect_stroke(
@@ -141,21 +193,6 @@ impl SnifferApp {
                 Stroke::new(1.0, BORDER_COLOR),
                 StrokeKind::Inside,
             );
-
-            let response = ui
-                .interact(
-                    item.rect,
-                    egui::Id::unique(("treemap-cell", index)),
-                    egui::Sense::click(),
-                )
-                .on_hover_ui(|ui| tooltip(ui, item));
-
-            if response.clicked() && item.is_dir {
-                next_focus = Some(item.path.clone());
-            }
-            if response.secondary_clicked() {
-                go_up = true;
-            }
 
             if item.rect.width() >= LABEL_MIN_WIDTH && item.rect.height() >= LABEL_MIN_HEIGHT {
                 let cell_painter = painter.with_clip_rect(item.rect);
@@ -175,6 +212,18 @@ impl SnifferApp {
                     Color32::from_gray(220),
                 );
             }
+        }
+
+        let mut next_focus: Option<PathBuf> = None;
+        let mut go_up = false;
+        if response.clicked()
+            && let Some(item) = hovered
+            && item.is_dir
+        {
+            next_focus = Some(item.path.clone());
+        }
+        if response.secondary_clicked() && hovered.is_some() {
+            go_up = true;
         }
 
         if go_up {
@@ -208,7 +257,11 @@ impl eframe::App for SnifferApp {
         }
         self.top_bar(ui);
         egui::CentralPanel::default().show(ui, |ui| {
-            self.draw_treemap(ui);
+            if let Some(error) = &self.error {
+                ui.label(error);
+            } else {
+                self.draw_treemap(ui);
+            }
         });
     }
 }
