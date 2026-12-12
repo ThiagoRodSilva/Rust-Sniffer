@@ -16,10 +16,20 @@ fn main() -> eframe::Result<()> {
         })
         .unwrap_or_else(|| PathBuf::from("."));
 
+    let icon = image::load_from_memory(include_bytes!("../assets/icon.ico"))
+        .expect("valid icon")
+        .to_rgba8();
+    let (width, height) = icon.dimensions();
+
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_inner_size([1100.0, 720.0])
-            .with_title("Rust-Sniffer"),
+            .with_title("Rust-Sniffer")
+            .with_icon(eframe::egui::IconData {
+                rgba: icon.into_raw(),
+                width,
+                height,
+            }),
         ..Default::default()
     };
 
@@ -28,4 +38,17 @@ fn main() -> eframe::Result<()> {
         options,
         Box::new(move |_cc| Ok(Box::new(app::SnifferApp::new(root)))),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn icon_decodes_to_rgba() {
+        let icon = image::load_from_memory(include_bytes!("../assets/icon.ico"))
+            .expect("valid icon")
+            .to_rgba8();
+        let (width, height) = icon.dimensions();
+        assert!(width > 0 && height > 0);
+        assert_eq!(icon.into_raw().len(), (width * height * 4) as usize);
+    }
 }
