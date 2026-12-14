@@ -2,6 +2,7 @@
 
 mod app;
 mod scan;
+mod theme;
 mod treemap;
 
 use std::path::PathBuf;
@@ -36,7 +37,7 @@ fn main() -> eframe::Result<()> {
     eframe::run_native(
         "Rust-Sniffer",
         options,
-        Box::new(move |_cc| Ok(Box::new(app::SnifferApp::new(root)))),
+        Box::new(move |cc| Ok(Box::new(app::SnifferApp::new(root, cc)))),
     )
 }
 

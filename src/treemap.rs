@@ -30,8 +30,10 @@ pub struct TreemapRect {
 /// [`MIN_RECT_SIZE`] are discarded. Every emitted rectangle is clamped to its
 /// parent, so containment always holds. At most [`MAX_RECTS`] are emitted.
 ///
-/// The caller must pass children sorted by size, largest first; the layout
-/// keeps that order.
+/// Each level uses the Squarified Treemap algorithm (Bruls et al.): children
+/// are grouped into rows whose worst aspect ratio is minimized, so cells stay
+/// close to squares instead of degenerating in tiras finas. Children are
+/// sorted by size, largest first, inside each level.
 pub fn compute_treemap(
     node: &FsNode,
     area: Rect,
@@ -54,51 +56,30 @@ fn layout(
     if depth >= max_depth || area.width() <= 0.0 || area.height() <= 0.0 || out.len() >= MAX_RECTS {
         return;
     }
-    let total: u64 = node.children.iter().map(|child| child.size).sum();
+    let mut children: Vec<&FsNode> = node.children.iter().filter(|child| child.size > 0).collect();
+    if children.is_empty() {
+        return;
+    }
+    children.sort_by_key(|child| std::cmp::Reverse(child.size));
+
+    let total: u64 = children.iter().map(|child| child.size).sum();
     if total == 0 {
         return;
     }
+    // Area of one unit of value, so sizes become absolute areas.
+    let scale = (area.width() as f64 * area.height() as f64) / total as f64;
+    let areas: Vec<f64> = children.iter().map(|child| child.size as f64 * scale).collect();
+    let laid_out = squarify(&areas, area);
 
-    let horizontal = depth.is_multiple_of(2);
-    let mut offset = 0.0f32;
-
-    for child in node.children.iter().filter(|child| child.size > 0) {
-        // Remaining space only shrinks, so no later child can fit once it is
-        // below the minimum. Break instead of looping over the dropped tail.
-        let remaining = if horizontal {
-            area.width() - offset
-        } else {
-            area.height() - offset
-        };
-        if remaining < min_size || out.len() >= MAX_RECTS {
+    for (index, child) in children.iter().enumerate() {
+        if out.len() >= MAX_RECTS {
             break;
         }
-        let fraction = child.size as f32 / total as f32;
-        let rect = if horizontal {
-            let width = area.width() * fraction;
-            let rect = Rect::from_min_size(
-                pos2(area.left() + offset, area.top()),
-                vec2(width, area.height()),
-            );
-            offset += width;
-            rect
-        } else {
-            let height = area.height() * fraction;
-            let rect = Rect::from_min_size(
-                pos2(area.left(), area.top() + offset),
-                vec2(area.width(), height),
-            );
-            offset += height;
-            rect
-        };
-        let rect = rect.intersect(area);
-
-        // Small cells are dropped, but their share stays consumed so the
-        // remaining cells keep their proportions.
+        // Cells below the minimum are dropped; their area simply stays unused.
+        let rect = laid_out[index].intersect(area);
         if rect.width() < min_size || rect.height() < min_size {
             continue;
         }
-
         out.push(TreemapRect {
             path: child.path.clone(),
             name: child.name.clone(),
@@ -118,6 +99,109 @@ fn layout(
         };
         layout(child, content_rect, depth + 1, max_depth, min_size, out);
     }
+}
+
+/// Divide `area` entre `areas` (áreas já absolutas) em retângulos os mais
+/// quadrados possível. Itens cuja área não caber ficam com [`Rect::NOTHING`].
+fn squarify(areas: &[f64], area: Rect) -> Vec<Rect> {
+    let mut rects = vec![Rect::NOTHING; areas.len()];
+    let mut remaining = area;
+    let mut start = 0;
+
+    while start < areas.len() {
+        let side = remaining.width().max(remaining.height()) as f64;
+        if side <= 0.0 {
+            break;
+        }
+        // Monta a linha enquanto acrescentar o próximo item melhorar (ou
+        // empatar) a pior proporção da linha.
+        let mut row: Vec<usize> = vec![start];
+        start += 1;
+        while start < areas.len() {
+            let mut probe = row.clone();
+            probe.push(start);
+            if worst_ratio(&probe, areas, side) <= worst_ratio(&row, areas, side) {
+                row = probe;
+                start += 1;
+            } else {
+                break;
+            }
+        }
+        if !layout_row(&row, areas, &mut remaining, &mut rects) {
+            break;
+        }
+    }
+    rects
+}
+
+/// Pior proporção (lado maior / lado menor) entre os itens de `row`.
+fn worst_ratio(row: &[usize], areas: &[f64], side: f64) -> f64 {
+    if side <= 0.0 {
+        return f64::INFINITY;
+    }
+    let sum: f64 = row.iter().map(|&index| areas[index]).sum();
+    if sum <= 0.0 {
+        return f64::INFINITY;
+    }
+    let thickness = sum / side;
+    if thickness <= 0.0 {
+        return f64::INFINITY;
+    }
+    let mut worst = 0.0f64;
+    for &index in row {
+        let length = areas[index] / thickness;
+        let ratio = (length / thickness).max(thickness / length);
+        worst = worst.max(ratio);
+    }
+    worst
+}
+
+/// Pinta `row` como uma faixa na borda de `remaining` e encolhe `remaining`.
+/// Retorna false quando não há mais espaço útil.
+fn layout_row(
+    row: &[usize],
+    areas: &[f64],
+    remaining: &mut Rect,
+    out: &mut [Rect],
+) -> bool {
+    let (width, height) = (remaining.width(), remaining.height());
+    if width <= 0.0 || height <= 0.0 {
+        return false;
+    }
+    let horizontal = width >= height;
+    let side = width.max(height) as f64;
+    let sum: f64 = row.iter().map(|&index| areas[index]).sum();
+    let thickness = ((sum / side) as f32).max(0.0);
+    let thickness = if horizontal {
+        thickness.min(height)
+    } else {
+        thickness.min(width)
+    };
+    if thickness <= 0.0 {
+        return false;
+    }
+
+    let strip = if horizontal {
+        Rect::from_min_size(remaining.min, vec2(width, thickness))
+    } else {
+        Rect::from_min_size(remaining.min, vec2(thickness, height))
+    };
+    let mut offset = 0.0f32;
+    for &index in row {
+        let length = (areas[index] as f32 / thickness).max(0.0);
+        out[index] = if horizontal {
+            Rect::from_min_size(pos2(strip.left() + offset, strip.top()), vec2(length, thickness))
+        } else {
+            Rect::from_min_size(pos2(strip.left(), strip.top() + offset), vec2(thickness, length))
+        };
+        offset += length;
+    }
+    *remaining = if horizontal {
+        Rect::from_min_max(pos2(remaining.left(), strip.bottom()), remaining.max)
+    } else {
+        Rect::from_min_max(pos2(strip.right(), remaining.top()), remaining.max)
+    };
+    true
 }
 
 #[cfg(test)]
@@ -216,7 +300,53 @@ mod tests {
         let area = Rect::from_min_size(pos2(0.0, 0.0), vec2(100.0, 100.0));
         let rects = compute_treemap(&root, area, 1, 2.0);
         assert_eq!(rects.len(), 1);
-        assert!((rects[0].rect.width() - 100.0 * 100.0 / 101.0).abs() < 0.01);
+        // O quadrado grande ocupa a fração 100/101 da área total.
+        let expected = area.width() * area.height() * 100.0 / 101.0;
+        assert!((rects[0].rect.area() - expected).abs() < 0.01);
+    }
+
+    #[test]
+    fn equal_children_form_squares() {
+        let root = dir(
+            "root",
+            vec![
+                file("a", 25),
+                file("b", 25),
+                file("c", 25),
+                file("d", 25),
+            ],
+        );
+        let area = Rect::from_min_size(pos2(0.0, 0.0), vec2(100.0, 100.0));
+        let rects = compute_treemap(&root, area, 1, 1.0);
+        assert_eq!(rects.len(), 4);
+        for rect in &rects {
+            assert!((rect.rect.width() - 50.0).abs() < 0.01, "largura: {:?}", rect.name);
+            assert!(
+                (rect.rect.height() - 50.0).abs() < 0.01,
+                "altura: {:?}",
+                rect.name
+            );
+        }
+    }
+
+    #[test]
+    fn aspect_ratios_stay_sane() {
+        let root = dir(
+            "root",
+            vec![file("big", 50), file("mid", 30), file("small", 20)],
+        );
+        let area = Rect::from_min_size(pos2(0.0, 0.0), vec2(100.0, 100.0));
+        let rects = compute_treemap(&root, area, 1, 1.0);
+        assert_eq!(rects.len(), 3);
+        for rect in &rects {
+            let ratio = rect.rect.width() / rect.rect.height();
+            assert!(
+                ratio < 2.5 && ratio > 1.0 / 2.5,
+                "proporção ruim em {}: {ratio}",
+                rect.name
+            );
+            assert!(contains(area, rect.rect));
+        }
     }
 
     #[test]
